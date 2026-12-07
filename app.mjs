@@ -164,8 +164,28 @@ function finishCloner(status) {
   clonerController = null;
   $('cloner-stop').hidden = true;
   $('cloner-stop').disabled = false;
+  $('cloner-stop').textContent = '⏹ Остановить клонирование';
   $('cloner-submit').disabled = false;
   if (status) $('cloner-status-text').textContent = status;
+}
+
+async function requestClonerCancel(jobId) {
+  const requests = jobId
+    ? [[`${CLONER_API}/cancel/${encodeURIComponent(jobId)}`, {method: 'POST'}]]
+    : [];
+  // These fallbacks let the server clear a stale global job after a page reload.
+  requests.push([`${CLONER_API}/cancel`, {method: 'POST'}]);
+  requests.push([`${CLONER_API}/cancel?force=1`, {method: 'POST'}]);
+  requests.push([`${CLONER_API}/cancel-current`, {method: 'POST'}]);
+  let lastError = null;
+  for (const [url, options] of requests) {
+    try {
+      const response = await fetch(url, options);
+      if (response.ok) return;
+      lastError = new Error(`сервер вернул ${response.status}`);
+    } catch (error) { lastError = error; }
+  }
+  throw lastError || new Error('сервер не подтвердил отмену');
 }
 
 async function stopCloner() {
@@ -175,13 +195,18 @@ async function stopCloner() {
   $('cloner-stop').disabled = true;
   $('cloner-status-text').textContent = '⏹ Останавливаем клонирование…';
   if (!jobId) {
-    clonerJobId = null;
-    finishCloner('⏹ Клонирование остановлено.');
+    try {
+      await requestClonerCancel(null);
+      clonerJobId = null;
+      finishCloner('⏹ Активная задача на сервере остановлена.');
+    } catch (error) {
+      clonerJobId = null;
+      finishCloner(`⚠️ Локально остановлено, но сервер не подтвердил отмену (${error.message}).`);
+    }
     return;
   }
   try {
-    const r = await fetch(`${CLONER_API}/cancel/${encodeURIComponent(jobId)}`, {method: 'POST'});
-    if (!r.ok) throw new Error(`сервер вернул ${r.status}`);
+    await requestClonerCancel(jobId);
     clonerJobId = null;
     finishCloner('⏹ Клонирование остановлено.');
   } catch (error) {
@@ -228,6 +253,14 @@ $('cloner-form').onsubmit = async e => {
     const resp = await fetch(`${CLONER_API}/clone`, { method: 'POST', body: fd, signal: clonerController.signal });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({detail: resp.statusText}));
+      if (resp.status === 409) {
+        clonerJobId = null;
+        $('cloner-stop').hidden = false;
+        $('cloner-stop').textContent = '⏹ Сбросить активную задачу';
+        $('cloner-status-text').textContent = '⏳ На сервере уже идёт клонирование. Нажмите «Сбросить активную задачу», если предыдущая задача зависла.';
+        $('cloner-submit').disabled = false;
+        return;
+      }
       throw new Error(err.detail || resp.statusText);
     }
     const { job_id, files: cnt } = await resp.json();
