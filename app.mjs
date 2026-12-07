@@ -157,6 +157,39 @@ runSort();
 const CLONER_API = 'https://applicants-miniapp-production.up.railway.app';
 let clonerJobId = null;
 let clonerPollTimer = null;
+let clonerController = null;
+
+function finishCloner(status) {
+  if (clonerPollTimer) { clearInterval(clonerPollTimer); clonerPollTimer = null; }
+  clonerController = null;
+  $('cloner-stop').hidden = true;
+  $('cloner-stop').disabled = false;
+  $('cloner-submit').disabled = false;
+  if (status) $('cloner-status-text').textContent = status;
+}
+
+async function stopCloner() {
+  const jobId = clonerJobId;
+  if (clonerPollTimer) { clearInterval(clonerPollTimer); clonerPollTimer = null; }
+  if (clonerController) clonerController.abort();
+  $('cloner-stop').disabled = true;
+  $('cloner-status-text').textContent = '⏹ Останавливаем клонирование…';
+  if (!jobId) {
+    clonerJobId = null;
+    finishCloner('⏹ Клонирование остановлено.');
+    return;
+  }
+  try {
+    const r = await fetch(`${CLONER_API}/cancel/${encodeURIComponent(jobId)}`, {method: 'POST'});
+    if (!r.ok) throw new Error(`сервер вернул ${r.status}`);
+    clonerJobId = null;
+    finishCloner('⏹ Клонирование остановлено.');
+  } catch (error) {
+    // The local poll is stopped even when an older server has no cancel route.
+    clonerJobId = null;
+    finishCloner(`⚠️ Локально остановлено, но сервер не подтвердил отмену (${error.message}).`);
+  }
+}
 
 $('cloner-file').onchange = e => {
   const files = [...e.target.files];
@@ -181,14 +214,18 @@ $('cloner-form').onsubmit = async e => {
   $('cloner-status-card').hidden = false;
   $('cloner-status-text').textContent = `⏳ Отправка ${files.length} файл(ов)…`;
   $('cloner-download').hidden = true;
+  $('cloner-stop').hidden = false;
+  $('cloner-stop').disabled = false;
   if (clonerPollTimer) clearInterval(clonerPollTimer);
+  if (clonerController) clonerController.abort();
+  clonerController = new AbortController();
 
   try {
     const fd = new FormData();
     fd.append('proxy', proxy);
     for (const f of files) fd.append('tdata_zip', f, f.name);
 
-    const resp = await fetch(`${CLONER_API}/clone`, { method: 'POST', body: fd });
+    const resp = await fetch(`${CLONER_API}/clone`, { method: 'POST', body: fd, signal: clonerController.signal });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({detail: resp.statusText}));
       throw new Error(err.detail || resp.statusText);
@@ -198,8 +235,11 @@ $('cloner-form').onsubmit = async e => {
     $('cloner-status-text').textContent = `🔄 Клонирование ${cnt ?? files.length} архив(ов)…`;
     clonerPollTimer = setInterval(clonerPoll, 3000);
   } catch (err) {
-    $('cloner-status-text').textContent = `❌ Ошибка: ${err.message}`;
-    $('cloner-submit').disabled = false;
+    if (err.name === 'AbortError') finishCloner('⏹ Клонирование остановлено.');
+    else {
+      $('cloner-status-text').textContent = `❌ Ошибка: ${err.message}`;
+      finishCloner();
+    }
   }
 };
 
@@ -209,16 +249,12 @@ async function clonerPoll() {
     const r = await fetch(`${CLONER_API}/status/${clonerJobId}`);
     const j = await r.json();
     if (j.status === 'done') {
-      clearInterval(clonerPollTimer);
       const ok = j.ok_count ?? '?';
       const total = j.total ?? '?';
-      $('cloner-status-text').textContent = `✅ Готово! Склонировано: ${ok}/${total}`;
       $('cloner-download').hidden = false;
-      $('cloner-submit').disabled = false;
+      finishCloner(`✅ Готово! Склонировано: ${ok}/${total}`);
     } else if (j.status === 'error') {
-      clearInterval(clonerPollTimer);
-      $('cloner-status-text').textContent = `❌ Ошибка: ${j.error || 'неизвестная ошибка'}`;
-      $('cloner-submit').disabled = false;
+      finishCloner(`❌ Ошибка: ${j.error || 'неизвестная ошибка'}`);
     } else {
       const ok = j.ok_count ?? 0;
       const total = j.total ?? '?';
@@ -228,6 +264,7 @@ async function clonerPoll() {
   } catch {}
 }
 
+$('cloner-stop').onclick = stopCloner;
 $('cloner-download').onclick = () => {
   if (!clonerJobId) return;
   const a = document.createElement('a');
